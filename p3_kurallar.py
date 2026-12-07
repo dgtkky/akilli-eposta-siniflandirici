@@ -278,26 +278,111 @@ def icerik_isaretleri(konu, metin, gonderen=""):
     return bulunanlar
 
 
+# ---------- Gönderen doğrulaması (SPF / DKIM / DMARC) ----------
+# Gmail, gelen her e-postaya "Authentication-Results: mx.google.com; dkim=pass ...; spf=pass ...;
+# dmarc=pass (p=REJECT ...)" başlığını ekler. Yalnızca Gmail'in eklediği (en üstteki,
+# mx.google.com) başlığa güvenilir: gönderen kendi e-postasına sahte bir başlık koyabilir.
+
+GUVENILIR_SUNUCU = "mx.google.com"
+DOGRULAMA_GEREKCESI = "Gönderen doğrulaması başarısız: adres taklit edilmiş olabilir (SPF/DKIM/DMARC)"
+BASLIK_ADI = re.compile(r"^\s*(?:arc-)?authentication-results\s*:", re.IGNORECASE | re.MULTILINE)
+SONUC_DESENI = re.compile(r"\b(spf|dkim|dmarc)\s*=\s*([a-z]+)\s*(\([^)]*\))?", re.IGNORECASE)
+
+def kimlik_dogrulamasi(baslik):
+    """Authentication-Results başlığını okur:
+    {"spf": "pass", "dkim": "pass", "dmarc": "pass", "politika": "reject", "sonuc": "gecti"}
+    sonuc: gecti / basarisiz / belirsiz. Başlık yoksa, Gmail'in değilse veya okunamıyorsa None."""
+    if isinstance(baslik, list):                      # n8n aynı adlı birden çok başlığı dizi verebilir
+        baslik = "\n".join(str(b) for b in baslik)
+    if not baslik or not str(baslik).strip():
+        return None
+    # Başlıklara böl; "Authentication-Results:" öneki olmayan tek değer de kabul edilir
+    parcalar = [p for p in BASLIK_ADI.split(str(baslik)) if p.strip()]
+    ilk = parcalar[0]                                 # en üstteki başlık = Gmail'in eklediği
+    sunucu = ilk.split(";", 1)[0].strip().lower()
+    if sunucu != GUVENILIR_SUNUCU or ";" not in ilk:  # ARC başlığı "i=1;" ile başlar, o da elenir
+        return None
+
+    degerler = {"spf": [], "dkim": [], "dmarc": []}
+    politika = None
+    for ad, deger, aciklama in SONUC_DESENI.findall(ilk.split(";", 1)[1]):
+        ad, deger = ad.lower(), deger.lower()
+        degerler[ad].append(deger)
+        if ad == "dmarc" and politika is None:        # "dmarc=fail (p=REJECT sp=REJECT dis=...)"
+            p = re.search(r"\bp=([a-z]+)", aciklama, re.IGNORECASE)
+            politika = p.group(1).lower() if p else None
+    if not any(degerler.values()):
+        return None
+
+    dkim = degerler["dkim"]                           # birden çok imza: biri geçerse yeter
+    sonuc = {"spf": degerler["spf"][0] if degerler["spf"] else None,
+             "dkim": "pass" if "pass" in dkim else "fail" if "fail" in dkim else (dkim[0] if dkim else None),
+             "dmarc": degerler["dmarc"][0] if degerler["dmarc"] else None,
+             "politika": politika}
+    dmarc_var = sonuc["dmarc"] in ("pass", "fail")    # none / temperror / alan yok -> DMARC sonucu yok
+    if sonuc["dmarc"] == "fail" or (not dmarc_var and sonuc["spf"] == "fail" and sonuc["dkim"] == "fail"):
+        sonuc["sonuc"] = "basarisiz"
+    elif sonuc["dmarc"] == "pass" or (not dmarc_var and sonuc["spf"] == "pass" and sonuc["dkim"] == "pass"):
+        sonuc["sonuc"] = "gecti"
+    else:
+        sonuc["sonuc"] = "belirsiz"                   # softfail, neutral, yalnızca biri fail vb.
+    return sonuc
+
+def dogrulama_ozeti(d):
+    """{"spf": "fail", ...} -> 'SPF=fail, DKIM=fail, DMARC=fail (p=REJECT)'"""
+    dmarc = d["dmarc"] or "yok"
+    if d["politika"]:
+        dmarc += f" (p={d['politika'].upper()})"
+    return f"SPF={d['spf'] or 'yok'}, DKIM={d['dkim'] or 'yok'}, DMARC={dmarc}"
+
+
 # ---------- Ana fonksiyon ----------
 
-def gonderen_kontrol(gonderen):
+def gonderen_kontrol(gonderen, kimlik_dogrulama=""):
     """Gönderen satırını kontrol eder. Dönen sözlükteki 'karar':
-    ŞÜPHELİ (kesin), GÜVENLİ LİSTE (kontrol atlanır) veya QWEN'E (bulgular ipucu olur)."""
+    ŞÜPHELİ (kesin), GÜVENLİ LİSTE (kontrol atlanır) veya QWEN'E (bulgular ipucu olur).
+    kimlik_dogrulama: Gmail'in Authentication-Results başlığı (yoksa boş; davranış değişmez)."""
     gorunen_ad, adres = parseaddr(str(gonderen))
     adres = adres.strip().lower()
     alan = adres.rsplit("@", 1)[1] if "@" in adres else ""
+    dogrulama = kimlik_dogrulamasi(kimlik_dogrulama)
     sonuc = {"gonderen": gonderen, "adres": adres, "alan": alan, "liste": None,
-             "taklit": None, "bulgular": [], "ucretsiz": False, "karar": QWEN, "gerekce": ""}
+             "taklit": None, "bulgular": [], "ucretsiz": False, "karar": QWEN, "gerekce": "",
+             "dogrulama": dogrulama, "dogrulama_hatasi": False}
+
+    # 1) Engelli liste
+    if alan and listede_mi(adres, alan, satirlari_oku(ENGELLI_LISTE)):
+        sonuc.update(liste="engelli", karar=SUPHELI,
+                     gerekce=f"Gönderen ({adres}) engelli gönderenler listesinde.")
+        return sonuc
+
+    # 1b) Gönderen doğrulaması başarısız. E-posta grupları ve yönlendirme gerçek e-postalarda da
+    #     doğrulamayı bozabildiği için yalnızca şu durumlarda kesin ŞÜPHELİ:
+    #     (a) dmarc=fail ve alan adının politikası p=QUARANTINE / p=REJECT,
+    #     (b) gönderen adı veya adresi bilinen bir markayı iddia ediyor,
+    #     (c) adres güvenli listede (güvenli liste dikkate alınmaz).
+    #     Diğer başarısız durumlar Qwen'e uyarı olarak gider (kural_ipucu).
+    if dogrulama and dogrulama["sonuc"] == "basarisiz":
+        nedenler = []
+        if dogrulama["dmarc"] == "fail" and dogrulama["politika"] in ("quarantine", "reject"):
+            nedenler.append(f"Alan adının DMARC politikası (p={dogrulama['politika'].upper()}) "
+                            "doğrulamadan geçemeyen e-postaların reddedilmesini istiyor.")
+        iddia = iddia_edilen_markalar(gonderen, markalari_oku())
+        if iddia:
+            nedenler.append(f"Gönderen bilinen bir markadan ({iddia[0]}) geliyormuş gibi görünüyor.")
+        if alan and listede_mi(adres, alan, satirlari_oku(GUVENLI_LISTE)):
+            nedenler.append("Adres güvenli listede ama doğrulamadan geçemedi; güvenli liste dikkate alınmadı.")
+        if nedenler:
+            sonuc.update(karar=SUPHELI, dogrulama_hatasi=True,
+                         gerekce=f"{DOGRULAMA_GEREKCESI}. Sonuçlar: {dogrulama_ozeti(dogrulama)}. "
+                                 + " ".join(nedenler))
+            return sonuc
 
     if not alan:
         sonuc["gerekce"] = "Gönderen adresi yok veya okunamadı; karar içeriğe göre verilecek."
         return sonuc
 
-    # 1) Listeler: önce engelli, sonra güvenli
-    if listede_mi(adres, alan, satirlari_oku(ENGELLI_LISTE)):
-        sonuc.update(liste="engelli", karar=SUPHELI,
-                     gerekce=f"Gönderen ({adres}) engelli gönderenler listesinde.")
-        return sonuc
+    # 1c) Güvenli liste
     if listede_mi(adres, alan, satirlari_oku(GUVENLI_LISTE)):
         sonuc.update(liste="guvenli", karar=GUVENLI_GONDEREN,
                      gerekce=f"Gönderen ({adres}) güvenli gönderenler listesinde; gönderen adresi kuralları atlandı.")

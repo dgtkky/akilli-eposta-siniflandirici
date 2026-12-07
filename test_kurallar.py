@@ -1,7 +1,9 @@
 """Model gerektirmeyen testler: python -m unittest -v test_kurallar.py"""
 import unittest
 from p3_kurallar import (gonderen_kontrol, marka_taklidi, asil_alan, listede_mi,
-                         talimat_enjeksiyonu, icerik_isaretleri, SUPHELI, GUVENLI_GONDEREN, QWEN)
+                         talimat_enjeksiyonu, icerik_isaretleri, kimlik_dogrulamasi,
+                         DOGRULAMA_GEREKCESI, SUPHELI, GUVENLI_GONDEREN, QWEN)
+from p3_analiz import kural_ipucu
 
 def isaretler(metin, konu=""):
     """{"işaret": "ifade"} sözlüğü döndürür."""
@@ -161,7 +163,7 @@ class KurumsalAd(unittest.TestCase):
     def test_sirket_alaninda_kurumsal_ad(self):
         self.assertNotIn("kurumsal", self.bulgu('"Destek Ekibi" <destek@firma-ornek.com>'))
     def test_kelimenin_parcasi_sayilmaz(self):     # "Steam" içinde "team" var ama tam kelime değil
-        self.assertNotIn("kurumsal", self.bulgu('"Steamy Kitchen" <steamy@gmail.com>'))
+        self.assertNotIn("kurumsal", self.bulgu('"Steamy Mutfak" <steamy.mutfak.ornek@gmail.com>'))
     def test_sadece_ipucu(self):
         self.assertEqual(gonderen_kontrol('"Support Team" <help.desk@yahoo.com>')["karar"], QWEN)
     def test_ucretsiz_alan(self):
@@ -178,6 +180,127 @@ class NotrIpucu(unittest.TestCase):
         self.assertNotIn("belirgin bir sorun bulunmadı", ucretsiz)
         sirket = kural_ipucu(gonderen_kontrol("info@firma-ornek.com"))
         self.assertNotIn("herkes alabilir", sirket)
+
+# ---------- Gönderen doğrulaması (SPF / DKIM / DMARC) ----------
+
+def baslik(dkim="pass", spf="pass", dmarc="pass", politika="REJECT", sunucu="mx.google.com"):
+    """Gmail'in eklediği biçimde (çok satırlı, parantez içi açıklamalı) örnek başlık."""
+    satirlar = [f"Authentication-Results: {sunucu};"]
+    if dkim:
+        satirlar.append(f"       dkim={dkim} header.i=@firma-ornek.com header.s=s1 header.b=AbCd;")
+    if spf:
+        satirlar.append(f"       spf={spf} (google.com: domain of x@firma-ornek.com designates 192.0.2.1 "
+                        f"as permitted sender) smtp.mailfrom=x@firma-ornek.com;")
+    if dmarc:
+        aciklama = f" (p={politika} sp={politika} dis=NONE)" if politika else ""
+        satirlar.append(f"       dmarc={dmarc}{aciklama} header.from=firma-ornek.com")
+    return "\n".join(satirlar).rstrip(";")
+
+class DogrulamaAyristirma(unittest.TestCase):
+    def test_gercek_gmail_bicimi(self):
+        d = kimlik_dogrulamasi(baslik())
+        self.assertEqual((d["spf"], d["dkim"], d["dmarc"], d["politika"], d["sonuc"]),
+                         ("pass", "pass", "pass", "reject", "gecti"))
+    def test_onek_olmadan_ve_buyuk_harf(self):
+        d = kimlik_dogrulamasi("MX.GOOGLE.COM;  DKIM=FAIL ; SPF = FAIL ;DMARC=FAIL (P=QUARANTINE)")
+        self.assertEqual((d["dkim"], d["spf"], d["dmarc"], d["politika"], d["sonuc"]),
+                         ("fail", "fail", "fail", "quarantine", "basarisiz"))
+    def test_dmarc_fail(self):
+        self.assertEqual(kimlik_dogrulamasi(baslik(dmarc="fail"))["sonuc"], "basarisiz")
+    def test_dmarc_yok_spf_ve_dkim_fail(self):
+        d = kimlik_dogrulamasi(baslik(dkim="fail", spf="fail", dmarc=None))
+        self.assertEqual((d["dmarc"], d["politika"], d["sonuc"]), (None, None, "basarisiz"))
+    def test_dmarc_none_degeri_sonuc_yok_sayilir(self):
+        d = kimlik_dogrulamasi(baslik(dkim="fail", spf="fail", dmarc="none", politika=None))
+        self.assertEqual(d["sonuc"], "basarisiz")
+    def test_yalnizca_spf_fail_basarisiz_degil(self):
+        self.assertEqual(kimlik_dogrulamasi(baslik(spf="fail", dmarc=None))["sonuc"], "belirsiz")
+    def test_softfail_belirsiz(self):
+        self.assertEqual(kimlik_dogrulamasi(baslik(spf="softfail", dkim="none", dmarc=None))["sonuc"],
+                         "belirsiz")
+    def test_birden_cok_dkim(self):
+        cift = "mx.google.com; dkim=fail header.i=@a.com; dkim=pass header.i=@b.com; spf=pass"
+        self.assertEqual(kimlik_dogrulamasi(cift)["dkim"], "pass")
+    def test_baska_sunucunun_basligi_yok_sayilir(self):
+        self.assertIsNone(kimlik_dogrulamasi(baslik(sunucu="mx.saldirgan.xyz")))
+    def test_arc_basligi_yok_sayilir(self):
+        arc = "ARC-Authentication-Results: i=1; mx.google.com; dkim=pass; spf=pass; dmarc=pass"
+        self.assertIsNone(kimlik_dogrulamasi(arc))
+    def test_sahte_ikinci_baslik_kullanilmaz(self):
+        # En üstteki (Gmail'in) başlık başarısız; gönderenin koyduğu alttaki "pass" başlığı sayılmaz
+        iki = baslik(dkim="fail", spf="fail", dmarc="fail") + "\n" + baslik()
+        self.assertEqual(kimlik_dogrulamasi(iki)["sonuc"], "basarisiz")
+    def test_dizi_olarak_gelen_baslik(self):
+        d = kimlik_dogrulamasi([baslik(dmarc="fail"), baslik()])
+        self.assertEqual(d["sonuc"], "basarisiz")
+    def test_bos_veya_bozuk(self):
+        for deger in ["", "   ", None, [], "mx.google.com", "mx.google.com; arc=pass (i=1)", "rastgele yazı"]:
+            with self.subTest(deger=deger):
+                self.assertIsNone(kimlik_dogrulamasi(deger))
+
+class DogrulamaKurallari(unittest.TestCase):
+    def test_a_dmarc_fail_reject_kesin(self):
+        for politika in ("REJECT", "QUARANTINE"):
+            with self.subTest(politika=politika):
+                s = gonderen_kontrol("info@firma-ornek.com", baslik(dmarc="fail", politika=politika))
+                self.assertEqual(s["karar"], SUPHELI)
+                self.assertTrue(s["dogrulama_hatasi"])
+                self.assertIn(DOGRULAMA_GEREKCESI, s["gerekce"])
+                self.assertIn(f"p={politika}", s["gerekce"])
+    def test_dmarc_fail_p_none_kesin_degil(self):
+        s = gonderen_kontrol("info@firma-ornek.com", baslik(dmarc="fail", politika="NONE"))
+        self.assertEqual(s["karar"], QWEN)
+        self.assertFalse(s["dogrulama_hatasi"])
+        self.assertIn("e-posta grubu veya yönlendirme", kural_ipucu(s))
+    def test_dmarc_yok_spf_dkim_fail_kesin_degil(self):
+        s = gonderen_kontrol("uye@liste-ornek.org", baslik(dkim="fail", spf="fail", dmarc=None))
+        self.assertEqual(s["karar"], QWEN)
+        self.assertIn("e-posta grubu veya yönlendirme", kural_ipucu(s))
+    def test_b_marka_iddiasi_kesin(self):
+        durumlar = [
+            ("bilgi@garantibbva.com.tr", baslik(dmarc="fail", politika="NONE")),           # gerçek marka alanı
+            ('"PayPal Destek" <info@firma-ornek.com>', baslik(dkim="fail", spf="fail", dmarc=None)),  # görünen ad
+        ]
+        for gonderen, b in durumlar:
+            with self.subTest(gonderen=gonderen):
+                s = gonderen_kontrol(gonderen, b)
+                self.assertEqual(s["karar"], SUPHELI)
+                self.assertIn("bilinen bir markadan", s["gerekce"])
+    def test_c_guvenli_liste_dikkate_alinmaz(self):
+        s = gonderen_kontrol("ali@firma.com", baslik(dkim="fail", spf="fail", dmarc=None))
+        self.assertEqual(s["karar"], SUPHELI)
+        self.assertIsNone(s["liste"])
+        self.assertIn("güvenli liste dikkate alınmadı", s["gerekce"])
+    def test_guvenli_liste_dogrulama_gecti(self):
+        s = gonderen_kontrol("ali@firma.com", baslik())
+        self.assertEqual(s["karar"], GUVENLI_GONDEREN)
+    def test_engelli_liste_once_gelir(self):
+        s = gonderen_kontrol("x@ornek-dolandirici.xyz", baslik())
+        self.assertEqual((s["karar"], s["liste"]), (SUPHELI, "engelli"))
+    def test_gecti_otomatik_guvenli_degil(self):
+        s = gonderen_kontrol("info@firma-ornek.com", baslik())
+        self.assertEqual(s["karar"], QWEN)
+        self.assertIn("hesap ele geçirilmiş olabilir", kural_ipucu(s))
+    def test_gecti_ama_marka_taklidi(self):
+        # binance2.com sahibi kendi alanı için DMARC'tan geçebilir; taklit kararı korunur
+        s = gonderen_kontrol("destek@binance2.com", baslik())
+        self.assertEqual(s["karar"], SUPHELI)
+        self.assertIsNotNone(s["taklit"])
+    def test_belirsiz_kesin_degil(self):
+        s = gonderen_kontrol("info@firma-ornek.com", baslik(spf="softfail", dmarc=None))
+        self.assertEqual(s["karar"], QWEN)
+        self.assertIn("kesin sonuç vermedi", kural_ipucu(s))
+    def test_bos_baslik_davranis_ayni(self):
+        for gonderen in ["info@firma-ornek.com", "ali@firma.com", "destek@binance2.com",
+                         '"PayPal" <destek@gmail.com>', "(bilinmiyor)"]:
+            with self.subTest(gonderen=gonderen):
+                eski, yeni = gonderen_kontrol(gonderen), gonderen_kontrol(gonderen, "")
+                self.assertEqual(eski, yeni)
+                self.assertIsNone(yeni["dogrulama"])
+                self.assertNotIn("doğrulaması", kural_ipucu(yeni))
+    def test_adressiz_gonderen_dmarc_reject(self):
+        s = gonderen_kontrol("(bilinmiyor)", baslik(dmarc="fail"))
+        self.assertEqual(s["karar"], SUPHELI)
 
 if __name__ == "__main__":
     unittest.main()

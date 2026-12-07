@@ -12,7 +12,27 @@ Kod sade ve öğretici olsun. Açıklamalar Türkçe.
 ## Bir e-posta gelince sistemin çalışma sırası
 1. Gönderen listeleri kontrol edilir:
    - engelli_gonderenler.txt içindeyse → doğrudan ŞÜPHELİ (gerekçe: engelli listede).
-   - guvenli_gonderenler.txt içindeyse → yalnızca gönderen adresi kuralları (basit gönderen
+   - Gönderen doğrulaması (SPF/DKIM/DMARC; isteğe bağlı kimlik_dogrulama alanı = Gmail'in
+     Authentication-Results başlığı). Yalnızca en üstteki, mx.google.com'un eklediği başlık
+     okunur; ARC ve başka sunucuların başlıkları yok sayılır.
+     - Başarısız sayılır: dmarc=fail, ya da DMARC sonucu yokken SPF ve DKIM'in ikisi de fail.
+     - Kesin ŞÜPHELİ (aşama kural; gerekçe "Gönderen doğrulaması başarısız: adres taklit
+       edilmiş olabilir (SPF/DKIM/DMARC)" + sonuçlar) yalnızca başarısız VE şunlardan biri:
+       a) dmarc=fail ve politika p=QUARANTINE / p=REJECT,
+       b) gönderen adı veya adresi bilinen bir markayı iddia ediyor (bilinen_markalar.txt),
+       c) adres güvenli listede ("Adres güvenli listede ama doğrulamadan geçemedi; güvenli
+          liste dikkate alınmadı").
+     - Diğer başarısız durumlar (p=NONE ile dmarc=fail, DMARC yokken SPF+DKIM fail) kesin
+       karar vermez; e-posta grupları ve yönlendirme gerçek e-postalarda da doğrulamayı bozar.
+       Qwen'e "Gönderen doğrulaması başarısız; e-posta grubu veya yönlendirme de olabilir,
+       içeriğe dikkat et. Bu tek başına şüphe nedeni değildir; karar içeriğe göre verilmeli"
+       uyarısı gider.
+     - Geçti → otomatik GÜVENLİ DEĞİLDİR; bütün kontroller (marka taklidi dahil) çalışır,
+       Qwen'e "hesap ele geçirilmiş olabilir" ipucu gider. Belirsiz (softfail vb.) → yalnızca bilgi.
+     - Alan boş veya başlık yok → eski davranış birebir aynı (veri setinde bu başlık yok;
+       ölçümler değişmez).
+   - guvenli_gonderenler.txt içindeyse (ve doğrulamadan geçemeyen bir adres değilse) →
+     yalnızca gönderen adresi kuralları (basit gönderen
      kuralları ve marka taklidi) atlanır. Adres taklit edilebilir veya hesap ele geçirilebilir;
      bu yüzden enjeksiyon kontrolü, içerik işaretleri, RAG ve Qwen kararı yine çalışır.
      Qwen'e "Gönderen kullanıcının güvenli listesinde; ancak adres taklit edilmiş olabilir,
@@ -74,11 +94,16 @@ Ana kısım:
    (gönderen kuralları ve marka taklidi kontrolü modelsiz test edilebilir olsun)
    Benzer örnekler Qwen'e gösterilirken etiketin yanında kaynak da yazılır,
    ör. "[E1] ŞÜPHELİ (Nazario: oltalama örneği)", "[E2] ŞÜPHELİ (Nigerian: dolandırıcılık örneği)".
-4. app.py — Streamlit (Gönderen, Konu, Metin kutuları; şüpheliyse uyarı)
+4. app.py — Streamlit (Gönderen, Konu, Metin kutuları; isteğe bağlı "Gönderen doğrulaması"
+   seçimi: Bilinmiyor / Geçti / Başarısız → örnek Gmail başlığına çevrilir; şüpheliyse uyarı)
 Ek kısım:
 5. p4_degerlendirme.py — şüpheli/güvenli için doğruluk, kesinlik, geri çağırma, süre.
    Genel sonuçların yanında kaynak bazında da raporlanır
    (özellikle Nazario'daki oltalamaların yüzde kaçının yakalandığı).
-6. api.py (FastAPI, /analiz) + n8n Webhook akışı (dersteki campus_ask gibi)
+6. api.py (FastAPI, /analiz) + n8n Webhook akışı (dersteki campus_ask gibi).
+   /analiz isteğe bağlı kimlik_dogrulama alanını alır, cevapta dogrulama (spf, dkim, dmarc,
+   politika, sonuc) döner. Başlık günlüğe yazılmaz.
 7. n8n Gmail: ŞÜPHELİ → "Şüpheli" etiketi + uyarı; GÜVENLİ → konu etiketi.
+   Gmail Trigger tam veriyle (Simplify kapalı) çalışır; headers['authentication-results']
+   kimlik_dogrulama olarak API'ye gider, uyarıda "Doğrulama: SPF=…, DKIM=…, DMARC=…" yazar.
    Kişisel hesap değil, test Gmail hesabı kullanılır.

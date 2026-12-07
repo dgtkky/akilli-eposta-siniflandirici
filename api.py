@@ -5,7 +5,7 @@ Güvenlik:
   ulaşır; aynı ağdaki diğer cihazlar ulaşamaz.
 - /analiz için X-API-Anahtari başlığı zorunludur. Anahtar API_ANAHTARI ortam değişkeninden
   okunur; tanımlı değilse API başlamaz.
-- E-posta içeriği günlüğe yazılmaz; yalnızca karar, aşama ve süre yazılır.
+- E-posta içeriği ve doğrulama başlığı (adres içerir) günlüğe yazılmaz; yalnızca karar, aşama ve süre yazılır.
 
 Çalıştır:
     export API_ANAHTARI=...          (README.md'ye bakın)
@@ -31,6 +31,8 @@ class EpostaGirdi(BaseModel):
     gonderen: str = Field("", max_length=1_000)
     konu: str = Field("", max_length=2_000)
     metin: str = Field(..., max_length=200_000)   # aşırı büyük isteklere karşı sınır
+    # İsteğe bağlı: Gmail'in Authentication-Results başlığı (SPF/DKIM/DMARC). Boşsa kontrol yapılmaz.
+    kimlik_dogrulama: str = Field("", max_length=20_000)
 
     @field_validator("metin")
     @classmethod
@@ -45,6 +47,14 @@ class Isaret(BaseModel):
     ifade: str
 
 
+class Dogrulama(BaseModel):
+    spf: str | None
+    dkim: str | None
+    dmarc: str | None
+    politika: str | None            # DMARC politikası: none / quarantine / reject
+    sonuc: str                      # gecti / basarisiz / belirsiz
+
+
 class AnalizSonucu(BaseModel):
     karar: str                      # ŞÜPHELİ / GÜVENLİ
     tur: str                        # oltalama / dolandırıcılık / spam-reklam / -
@@ -54,6 +64,7 @@ class AnalizSonucu(BaseModel):
     isaretler: list[Isaret]
     asama: str                      # liste / kural / qwen / yedek
     guvenli_liste_uyarisi: bool     # güvenli listedeki adresten gelip ŞÜPHELİ çıktı mı
+    dogrulama: Dogrulama | None = None   # başlık gönderilmediyse veya okunamadıysa boş
     sure: float
 
 
@@ -101,7 +112,7 @@ def health():
 @app.post("/analiz", response_model=AnalizSonucu, dependencies=[Depends(anahtar_kontrol)])
 def analiz(girdi: EpostaGirdi):
     try:
-        s = analiz_et(girdi.gonderen, girdi.konu, girdi.metin)
+        s = analiz_et(girdi.gonderen, girdi.konu, girdi.metin, kimlik_dogrulama=girdi.kimlik_dogrulama)
     except Exception as hata:
         log.error("Analiz hatası: %s", type(hata).__name__)   # ayrıntı ve içerik yazılmaz
         raise HTTPException(status_code=503, detail="Analiz yapılamadı; Ollama çalışıyor mu?")
@@ -117,5 +128,6 @@ def analiz(girdi: EpostaGirdi):
         isaretler=s["isaretler"],
         asama=s["asama"],
         guvenli_liste_uyarisi=s["kural"]["liste"] == "guvenli" and s["karar"] == "ŞÜPHELİ",
+        dogrulama=s["kural"]["dogrulama"],
         sure=s["sure"],
     )

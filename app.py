@@ -6,6 +6,7 @@ böylece e-postadaki bir oltalama bağlantısı ekranda tıklanabilir hale gelme
 """
 import streamlit as st
 from p3_analiz import analiz_et, ORNEKLER, kaynak_aciklamasi, GUVENLI_LISTE_UYARISI
+from p3_kurallar import dogrulama_ozeti
 
 # Seçim kutusundaki ad -> p3_analiz.ORNEKLER içindeki ad (metinler tek yerde tutulur)
 SECENEKLER = {
@@ -19,6 +20,16 @@ SECENEKLER = {
     "Kargo bildirimi": "Kargo (TR)",
 }
 BOS = "(Boş — kendim yazacağım)"
+# Demo için gönderen doğrulaması seçimi -> Gmail'in eklediği biçimde örnek başlık.
+# Böylece seçim, n8n'den gelen gerçek başlıkla aynı yoldan (p3_kurallar.kimlik_dogrulamasi) geçer.
+DOGRULAMA_BASLIKLARI = {
+    "Bilinmiyor": "",
+    "Geçti": ("Authentication-Results: mx.google.com;\n dkim=pass header.i=@ornek.com;\n"
+              " spf=pass smtp.mailfrom=ornek.com;\n dmarc=pass (p=REJECT) header.from=ornek.com"),
+    "Başarısız": ("Authentication-Results: mx.google.com;\n dkim=fail header.i=@ornek.com;\n"
+                  " spf=fail smtp.mailfrom=ornek.com;\n dmarc=fail (p=REJECT) header.from=ornek.com"),
+}
+DOGRULAMA_SONUCU = {"gecti": "geçti", "basarisiz": "başarısız", "belirsiz": "kesin sonuç yok"}
 ORNEK = {ad: (gonderen, konu, metin) for ad, gonderen, konu, metin in ORNEKLER}
 
 
@@ -29,6 +40,7 @@ def ornek_yukle():
     st.session_state.gonderen = gonderen
     st.session_state.konu = konu
     st.session_state.metin = metin
+    st.session_state.dogrulama = "Bilinmiyor"
 
 
 def asama_etiketi(s):
@@ -36,6 +48,8 @@ def asama_etiketi(s):
     if s["asama"] == "liste":
         return "Gönderen listesi (engelli)"
     if s["asama"] == "kural":
+        if kural["dogrulama_hatasi"]:
+            return "Kural (modelsiz): gönderen doğrulaması başarısız"
         return "Kural (modelsiz): " + ("marka taklidi" if kural["taklit"] else "talimat enjeksiyonu")
     if s["asama"] == "yedek":
         return "Benzer e-postaların çoğunluğu (yedek)"
@@ -46,6 +60,9 @@ def asama_etiketi(s):
 
 def gonderen_satirlari(kural):
     satirlar = []
+    if kural.get("dogrulama"):
+        d = kural["dogrulama"]
+        satirlar.append(f"Gönderen doğrulaması {DOGRULAMA_SONUCU[d['sonuc']]}: {dogrulama_ozeti(d)}.")
     if kural["liste"] == "guvenli":
         satirlar.append("Gönderen güvenli listende: adres kuralları atlandı, içerik yine incelendi.")
     elif kural["liste"] == "engelli":
@@ -72,6 +89,8 @@ st.selectbox("Hazır örnek", [BOS, *SECENEKLER], key="ornek", on_change=ornek_y
 gonderen = st.text_input("Gönderen", key="gonderen", placeholder='"Ad Soyad" <adres@ornek.com>')
 konu = st.text_input("Konu", key="konu")
 metin = st.text_area("Metin", key="metin", height=220)
+dogrulama = st.selectbox("Gönderen doğrulaması (isteğe bağlı)", list(DOGRULAMA_BASLIKLARI), key="dogrulama",
+                         help="Gmail'deki SPF/DKIM/DMARC sonucunu taklit eder. Bilinmiyor: kontrol yapılmaz.")
 
 if st.button("Analiz et", type="primary"):
     if not metin.strip():
@@ -79,7 +98,7 @@ if st.button("Analiz et", type="primary"):
         st.stop()
     try:
         with st.spinner("Analiz ediliyor..."):
-            s = analiz_et(gonderen, konu, metin)
+            s = analiz_et(gonderen, konu, metin, kimlik_dogrulama=DOGRULAMA_BASLIKLARI[dogrulama])
     except Exception as hata:
         st.error(f"Analiz yapılamadı. Ollama çalışıyor mu ve `python p2_indeks.py` çalıştırıldı mı?\n\n"
                  f"Hata: {type(hata).__name__}")

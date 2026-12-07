@@ -1,7 +1,8 @@
 """Adım 3: Gönderen kontrolü + benzer e-postalar (RAG) + Qwen ile ŞÜPHELİ/GÜVENLİ kararı.
 
 Sıra (CLAUDE.md):
-  1. p3_kurallar: engelli liste / marka taklidi / talimat enjeksiyonu -> doğrudan ŞÜPHELİ.
+  1. p3_kurallar: engelli liste / başarısız gönderen doğrulaması / marka taklidi /
+     talimat enjeksiyonu -> doğrudan ŞÜPHELİ.
      Güvenli listedekiler için yalnızca gönderen adresi kuralları atlanır; içerik yine incelenir.
      Bu durumlarda Chroma'ya ve Qwen'e hiç gidilmez.
   2. Chroma'dan etiketli en benzer 5 e-posta.
@@ -18,7 +19,7 @@ from config import (DB_DIR, COLLECTION, OLLAMA_URL, CHAT_MODEL, MAX_KARAKTER, KE
                     NUM_PREDICT_KARAR, NUM_PREDICT_KONU)
 from p2_indeks import embedding_client
 from p3_kurallar import (gonderen_kontrol, talimat_enjeksiyonu, icerik_isaretleri, asil_alan,
-                         markalari_oku, sadelestir, TURKCE, SUPHELI, GUVENLI_GONDEREN)
+                         markalari_oku, sadelestir, dogrulama_ozeti, TURKCE, SUPHELI, GUVENLI_GONDEREN)
 
 ORNEK_UZUNLUK = 600   # her benzer örnekten Qwen'e gösterilen karakter sayısı
 GUVENLI_LISTE_UYARISI = ("Güvenli listedeki bir adresten geliyor ama içerik şüpheli; "
@@ -161,9 +162,21 @@ def baglam_olustur(benzerler):
         parcalar.append(f"[E{i}] {etiket} ({kaynak_aciklamasi(doc.metadata)})\n{icerik}")
     return "\n\n".join(parcalar)
 
+DOGRULAMA_IPUCU = {
+    "gecti": "Gönderen doğrulaması geçti (SPF/DKIM/DMARC): adres taklit edilmemiş görünüyor; "
+             "ancak hesap ele geçirilmiş olabilir, içeriği yine de değerlendir.",
+    "basarisiz": "Gönderen doğrulaması başarısız; e-posta grubu veya yönlendirme de olabilir, içeriğe dikkat et. "
+                 "Bu tek başına şüphe nedeni değildir; karar içeriğe göre verilmeli.",
+    "belirsiz": "Gönderen doğrulaması kesin sonuç vermedi; bu tek başına şüphe nedeni değildir.",
+}
+
 def kural_ipucu(kural):
     """p3_kurallar sonucunu Qwen'e verilecek kısa metne çevirir."""
     satirlar = [f"Gönderen: {isaretleri_temizle(kural['gonderen'])}"]
+    d = kural.get("dogrulama")
+    if d:   # başlık yoksa hiçbir satır eklenmez (ölçümlerde Qwen'e giden metin aynı kalır)
+        satirlar.append(f"Gönderen doğrulaması (Gmail): {dogrulama_ozeti(d)}.")
+        satirlar.append(DOGRULAMA_IPUCU[d["sonuc"]])
     if kural["liste"] == "guvenli":
         satirlar.append("Gönderen kullanıcının güvenli listesinde; ancak adres taklit edilmiş olabilir, "
                         "içeriği yine de değerlendir.")
@@ -269,22 +282,24 @@ def cogunluk_oyu(benzerler):
 
 # ---------- Ana fonksiyon ----------
 
-def analiz_et(gonderen, konu, metin, k=5, konu_bul=True):
-    """konu_bul=False: GÜVENLİ e-postalarda konu sınıflandırması yapılmaz (ölçümde zaman kazanmak için)."""
+def analiz_et(gonderen, konu, metin, k=5, konu_bul=True, kimlik_dogrulama=""):
+    """konu_bul=False: GÜVENLİ e-postalarda konu sınıflandırması yapılmaz (ölçümde zaman kazanmak için).
+    kimlik_dogrulama: Gmail'in Authentication-Results başlığı; boşsa doğrulama kontrolü yapılmaz."""
     baslangic = time.time()
     sonuc = {"karar": None, "tur": "-", "gerekce": "", "asama": None, "kural": None,
              "isaretler": icerik_isaretleri(konu, metin, gonderen),   # her durumda hesaplanır (Streamlit için)
              "benzerler": [], "cevap": "", "yedek_kullanildi": False, "kategori": None, "sure": 0}
 
-    # 1) Gönderen kontrolü: engelli liste veya marka taklidi -> Qwen'e gitmeden ŞÜPHELİ.
+    # 1) Gönderen kontrolü: engelli liste, başarısız doğrulama veya marka taklidi -> Qwen'e gitmeden ŞÜPHELİ.
     #    Güvenli listedekiler için yalnızca gönderen adresi kuralları atlanır; içerik yine incelenir.
-    kural = gonderen_kontrol(gonderen or "(bilinmiyor)")
+    kural = gonderen_kontrol(gonderen or "(bilinmiyor)", kimlik_dogrulama)
     sonuc["kural"] = kural
     guvenli_listede = kural["karar"] == GUVENLI_GONDEREN
     if kural["karar"] == SUPHELI:
+        kesin_kural = kural["taklit"] or kural["dogrulama_hatasi"]
         sonuc.update(karar="ŞÜPHELİ", gerekce=kural["gerekce"],
-                     tur="oltalama" if kural["taklit"] else "-",
-                     asama="kural" if kural["taklit"] else "liste")
+                     tur="oltalama" if kesin_kural else "-",
+                     asama="kural" if kesin_kural else "liste")
     elif enjeksiyon := talimat_enjeksiyonu(konu, metin):
         # Model bu tür komutlara uyabildiği için Qwen'e hiç gönderilmez
         sonuc.update(karar="ŞÜPHELİ", tur="oltalama", asama="kural",

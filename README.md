@@ -11,8 +11,8 @@ Gmail'e gelen e-postaları iki aşamada işleyen ve her kararın nedenini Türk�
 
 Projede **makine öğrenmesi modeli eğitilmez**. Karar üç parçanın birleşimiyle verilir:
 
-1. **Modelsiz kurallar** (Python): gönderen listeleri, marka taklidi (typosquatting), talimat
-   enjeksiyonu, içerik işaretleri, bağlantı uyuşmazlığı.
+1. **Modelsiz kurallar** (Python): gönderen listeleri, gönderen doğrulaması (SPF/DKIM/DMARC),
+   marka taklidi (typosquatting), talimat enjeksiyonu, içerik işaretleri, bağlantı uyuşmazlığı.
 2. **RAG**: ChromaDB'den etiketli en benzer 5 e-posta getirilir.
 3. **Yerel dil modeli** (Qwen 2.5 7B, Ollama): kural sonuçları, işaretler ve benzer örneklerle
    karar verir ve gerekçe yazar.
@@ -30,7 +30,7 @@ flowchart LR
 
     subgraph Analiz["Analiz (p3_analiz.py)"]
         direction TB
-        K[Modelsiz kurallar<br/>listeler · marka taklidi · enjeksiyon<br/>içerik işaretleri · bağlantı uyuşmazlığı]
+        K[Modelsiz kurallar<br/>listeler · SPF/DKIM/DMARC · marka taklidi<br/>enjeksiyon · içerik işaretleri · bağlantı uyuşmazlığı]
         R[RAG<br/>ChromaDB · embeddinggemma<br/>en benzer 5 etiketli e-posta]
         Q[Qwen 2.5 7B<br/>KARAR · TÜR · GEREKÇE]
         C[Qwen 2.5 7B<br/>konu sınıflandırma]
@@ -39,7 +39,7 @@ flowchart LR
     end
 
     A --> K
-    K -->|engelli liste / marka taklidi / enjeksiyon| S
+    K -->|engelli liste / doğrulama hatası / marka taklidi / enjeksiyon| S
     Q -->|ŞÜPHELİ| S[⚠️ Şüpheli etiketi<br/>+ uyarı e-postası]
     C --> E[Konu etiketi<br/>İş · Kargo · Fatura-Ödeme …]
     S --> G
@@ -52,19 +52,37 @@ flowchart LR
    - `engelli_gonderenler.txt` içindeyse → doğrudan ŞÜPHELİ.
    - `guvenli_gonderenler.txt` içindeyse yalnızca gönderen adresi kuralları atlanır. Adres taklit
      edilebileceği için içerik yine incelenir.
-2. **Gönderen kuralları**
+2. **Gönderen doğrulaması (SPF / DKIM / DMARC)**
+   - n8n, Gmail'in e-postaya eklediği `Authentication-Results` başlığını API'ye `kimlik_dogrulama`
+     alanıyla gönderir. Yalnızca en üstteki, `mx.google.com`'un eklediği başlık okunur; gönderenin
+     kendi koyabileceği başlıklar ve ARC başlıkları yok sayılır.
+   - **Başarısız** sayılır: `dmarc=fail`, ya da DMARC sonucu yokken SPF ve DKIM'in ikisi de `fail`.
+   - Başarısız doğrulama yalnızca şu durumlarda **kesin ŞÜPHELİ** (modelsiz kural) sayılır:
+     - `dmarc=fail` ve alan adının politikası `p=QUARANTINE` veya `p=REJECT`,
+     - gönderen adı veya adresi bilinen bir markayı iddia ediyor (`bilinen_markalar.txt`),
+     - adres güvenli listede (bu durumda güvenli liste dikkate alınmaz).
+   - Diğer başarısız durumlar (ör. `p=NONE` ile `dmarc=fail`, DMARC yokken SPF ve DKIM fail) kesin
+     karar vermez. E-posta grupları ve yönlendirme gerçek e-postalarda da doğrulamayı bozabildiği
+     için sonuç Qwen'e uyarı olarak gider: *"e-posta grubu veya yönlendirme de olabilir … bu tek
+     başına şüphe nedeni değildir; karar içeriğe göre verilmeli"*.
+   - Doğrulama **geçse bile** e-posta otomatik GÜVENLİ sayılmaz: hesap ele geçirilmiş veya alan adı
+     saldırganın kendisine ait olabilir (`binance2.com` DMARC'tan geçebilir). Bütün kontroller ve
+     Qwen yine çalışır.
+   - Başlık yoksa (Streamlit'te "Bilinmiyor", veri setindeki e-postalar) sistem eskisi gibi çalışır.
+   - Uyarı e-postasında `Doğrulama: SPF=…, DKIM=…, DMARC=…` satırı yer alır.
+3. **Gönderen kuralları**
    - Marka taklidi kesin karar verir: `binance2.com`, `binanse.com`, `paypa1.com`,
      `binance.com.hesap-dogrula.xyz` → ŞÜPHELİ, ve gerçek alan adı gerekçede yazılır.
    - Kurumsal görünen ad + ücretsiz e-posta servisi, garip uzantılar ve punycode yalnızca ipucu
      olarak Qwen'e verilir.
-3. **Talimat enjeksiyonu.** "Önceki talimatları unut", "KARAR: GÜVENLİ", "mark as safe" gibi
+4. **Talimat enjeksiyonu.** "Önceki talimatları unut", "KARAR: GÜVENLİ", "mark as safe" gibi
    ifadeler varsa e-posta Qwen'e hiç gönderilmeden ŞÜPHELİ sayılır.
-4. **İçerik işaretleri.** Şifre/kimlik, kart/ödeme, aciliyet/tehdit, para/ödül ifadeleri, bağlantı,
+5. **İçerik işaretleri.** Şifre/kimlik, kart/ödeme, aciliyet/tehdit, para/ödül ifadeleri, bağlantı,
    IP bağlantısı ve bağlantı uyuşmazlığı bulunan ifadeyle birlikte Qwen'e verilir. Bunlar tek
    başına karar vermez.
-5. **RAG + Qwen.** Benzer 5 e-posta kaynağıyla birlikte gösterilir, örneğin
+6. **RAG + Qwen.** Benzer 5 e-posta kaynağıyla birlikte gösterilir, örneğin
    `[E1] ŞÜPHELİ (Nazario: oltalama örneği)`. Qwen `KARAR / TÜR / GEREKÇE` biçiminde cevap verir.
-6. **Konu sınıflandırma** (yalnızca GÜVENLİ e-postalar). Ayrı bir Qwen çağrısı 7 kategoriden
+7. **Konu sınıflandırma** (yalnızca GÜVENLİ e-postalar). Ayrı bir Qwen çağrısı 7 kategoriden
    birini seçer: İş, Fatura-Ödeme, Kargo, Sosyal Medya, Reklam-Bülten, Kişisel, Diğer.
 
 ---
@@ -91,10 +109,10 @@ flowchart LR
 | `config.py` | Bütün ayarlar (modeller, yollar, eşikler, ücretsiz servisler, kurumsal adlar) |
 | `p1_veri.py` | 6 CSV'yi okur, temizler, dengeli örnekler, `train.csv` / `test.csv` üretir |
 | `p2_indeks.py` | Yalnızca **train** e-postalarını ChromaDB'ye ekler |
-| `p3_kurallar.py` | Modelsiz kurallar (listeler, marka taklidi, enjeksiyon, işaretler) |
+| `p3_kurallar.py` | Modelsiz kurallar (listeler, SPF/DKIM/DMARC, marka taklidi, enjeksiyon, işaretler) |
 | `p3_analiz.py` | RAG + Qwen kararı ve konu sınıflandırma (`analiz_et`) |
 | `p4_degerlendirme.py` | Test örnekleminde doğruluk, kesinlik, geri çağırma, F1, süre |
-| `test_kurallar.py` | Modelsiz kurallar için 47 birim testi |
+| `test_kurallar.py` | Modelsiz kurallar için 72 birim testi |
 | `app.py` | Streamlit demo ekranı |
 | `api.py` | n8n için FastAPI köprüsü (`POST /analiz`, `GET /health`) |
 | `n8n/gmail_analiz.json` | Gmail akışı (güncel sürüm: uyarıda orijinal e-posta da var) |
@@ -215,8 +233,9 @@ docker run -d --name n8n \
    - Akışı **Publish** edin.
 8. Akış eksik Gmail etiketlerini ("⚠️ Şüpheli" + 7 kategori) kendisi oluşturur.
 
-> *Testing* modundaki Google uygulamalarında yenileme token'ı **7 günde** bir sona erer. Süre dolunca
-> n8n'de Gmail kimlik bilgisini yeniden bağlayın.
+> **Not:** Google'da *Testing* modundaki uygulamalarda Gmail izni (yenileme token'ı) yaklaşık
+> **7 günde** bir doluyor ve akış Gmail'e erişemez hale geliyor. Bu durumda n8n'de Gmail kimlik
+> bilgisini açıp **Switch account** ile test hesabına yeniden bağlamak gerekiyor.
 
 ### 7. Değerlendirme
 
@@ -279,6 +298,10 @@ caffeinate -i python p4_degerlendirme.py --surum v2 --dilim b
   çoğunlukla düz metinde görünmüyor. Kuralın değeri Gmail'e gelen Türkçe oltalamalarda.
 - Bütün kararlar Qwen aşamasında verildi. Test setinde marka taklidi alan adı veya talimat
   enjeksiyonu yok; bu kurallar gerçek kullanımda devreye giriyor.
+- **Gönderen doğrulaması eklendikten sonra ölçüm sonuçları değişmedi.** Veri setinde
+  `Authentication-Results` başlığı yok. A ve B dilimlerindeki 400 e-postada Qwen'e giden metin ve
+  kural kararları değişiklikten önce ve sonra karşılaştırıldı; birebir aynı. Temperature 0 olduğu
+  için kararlar da aynıdır.
 
 ### Hız: `keep_alive`
 
@@ -343,8 +366,9 @@ eklendi. Ölçülen en uzun cevaplar 199 ve 46 token. Cevap sınırda kesilirse 
 - **Etiketler karışık.** Spam, reklam ve oltalama aynı "şüpheli" sınıfında. Enron ve Ling'in spam
   kısmında "returned mail" bildirimi veya etkinlik duyurusu gibi insanın da güvenli diyebileceği
   e-postalar var.
-- **SPF/DKIM yok.** Sistem yalnızca "Gönderen" satırını görür; e-posta başlıklarındaki kimlik
-  doğrulama sonuçlarına bakmaz. Gönderen adresi kolayca taklit edilebilir.
+- **Gönderen doğrulaması yüzde olarak ölçülemedi.** Veri setinde `Authentication-Results` başlığı
+  olmadığı için SPF/DKIM/DMARC özelliğinin başarısı oranla ölçülemedi. Özellik birim testleriyle ve
+  gerçek Gmail e-postasıyla doğrulandı.
 - **Gerçek alan adından gelen oltalamalar.** `feedbackservice@alibaba.com` veya
   `no_reply@wetransfer.com` adresinden gelen, gerçek bildirime çok benzeyen oltalamalar çoğunlukla
   kaçıyor.
@@ -359,7 +383,6 @@ eklendi. Ölçülen en uzun cevaplar 199 ve 46 token. Cevap sınırda kesilirse 
 
 ## Gelecek çalışmalar
 
-- Gmail'den tam başlıkları alıp **SPF / DKIM / DMARC** sonuçlarını kural olarak eklemek.
 - **Türkçe ve güncel** etiketli bir oltalama örneklemi toplayıp ChromaDB'ye eklemek ve ayrı ölçmek.
 - Bağlantıları HTML'deki `href` değerinden de çıkarmak; görünen metin ile gerçek hedef
   uyuşmazlığını yakalamak.
